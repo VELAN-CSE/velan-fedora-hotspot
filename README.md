@@ -16,37 +16,30 @@ also provide Internet access through a wired Ethernet uplink.
 
 ## Contents
 
-- [Problem and goals](#problem-and-goals)
-- [Architecture](#architecture)
-- [Hardware and network requirements](#hardware-and-network-requirements)
-- [Installation and initial setup](#installation-and-initial-setup)
-- [Configuration and everyday use](#configuration-and-everyday-use)
-- [Security](#security)
-- [Troubleshooting summary](#troubleshooting-summary)
+- [1. Architecture & Security](#1-architecture--security)
+- [2. Executable Setup Commands](#2-executable-setup-commands)
+- [3. Verification & Recovery Commands](#3-verification--recovery-commands)
 - [Detailed troubleshooting guide](docs/TROUBLESHOOTING.md)
 
-## Problem and goals
+## 1. Architecture & Security
+
+### Why this exists
 
 The built-in GNOME Wi-Fi hotspot is useful for simple, temporary sharing, but
-does not meet every persistent-hotspot use case:
+falls short for persistent use: it can disable the active client Wi-Fi
+connection, may reset credentials across sessions, and does not provide
+persistent MAC blocking or a live connected-device list.
 
-- Enabling it may disconnect the active Wi-Fi client connection.
-- It does not provide persistent MAC-address blocking as part of the hotspot
-  workflow.
-- It does not provide the desired live view of connected clients and their
-  hostnames, IP addresses, and MAC addresses.
-- Credentials may not remain stable across sessions or restarts.
-
-This design runs an independent access point on a virtual interface named
-`ap0`, with the gateway at `10.42.0.1/24`. It aims to keep the client interface
-(`wlp2s0`) connected where the adapter and driver permit it, or to share an
-Internet connection from a separate wired interface such as `enp3s0f4u2`.
+This design runs an independent virtual access point (`ap0`) at
+`10.42.0.1/24`. It can share wired Ethernet such as `enp3s0f4u2`, or run
+concurrently with a Wi-Fi client interface such as `wlp2s0` when the adapter
+and driver support that combination.
 
 The names `wlp2s0` and `enp3s0f4u2` are examples, not universal interface
 names. Determine the actual names on each computer before configuring the
 system.
 
-## Architecture
+### System architecture
 
 ```mermaid
 flowchart LR
@@ -63,6 +56,24 @@ flowchart LR
     Uplink --> WiFi["wlp2s0<br/>same supported channel"]
     Uplink --> Wired["Wired Ethernet<br/>e.g. enp3s0f4u2"]
 ```
+
+### System component and file map
+
+These are the roles of the intended installed components. They are not
+present in this documentation-only checkout.
+
+| Component | Intended role |
+|---|---|
+| `/usr/local/sbin/velan-hotspot` | Start/stop orchestration for the virtual AP, hostapd, DHCP, and network setup. |
+| `/usr/local/sbin/velan-hotspot-manager` | Narrow privileged helper for hotspot runtime operations requested by the GUI. |
+| `/usr/local/sbin/velan-hotspot-config` | Validate and safely apply hotspot settings such as SSID, passphrase, and client limit. |
+| `/usr/local/bin/velan-hotspot-manager-gui` | GTK4 / Libadwaita user interface for status, clients, configuration, blocking, and QR display. |
+| `/etc/systemd/system/velan-hotspot.service` | systemd unit that manages hotspot lifecycle and startup/shutdown integration. |
+| `/etc/udev/rules.d/99-velan-ap0-unmanaged.rules` | udev rule that marks `ap0` unmanaged by NetworkManager. |
+| `/etc/sudoers.d/velan-hotspot` | Least-privilege policy for the two privileged helper commands only. |
+| `~/.local/share/gnome-shell/extensions/velan-hotspot-toggle@local/` | GNOME Shell Quick Settings extension that exposes hotspot state and launches the GUI. |
+| `/etc/hostapd/hostapd.conf` | Private hostapd configuration containing the hotspot credentials. |
+| `/etc/hostapd/deny_mac.txt` | Local persistent deny list; do not publish because it may contain identifying MAC addresses. |
 
 ### Virtual access point and NetworkManager
 
@@ -153,7 +164,7 @@ It is intended to be generated with `qrencode`; temporary PNG images should
 be removed after use. Anyone who can scan or photograph the QR code can obtain
 the hotspot credentials, so share it only with trusted users.
 
-## Hardware and network requirements
+### Hardware and network requirements
 
 The intended target is Fedora Linux with:
 
@@ -183,12 +194,66 @@ Check `iw list` for supported interface modes and valid interface
 combinations. A successful `iw dev ... interface add` is not proof that
 concurrent AP and station operation will remain stable under load.
 
-## Installation and initial setup
+### Security model
+
+The intended security model is least privilege:
+
+- The sudoers policy should grant passwordless privilege only for the
+  `velan-hotspot-manager` and `velan-hotspot-config` commands, with no broad
+  shell, editor, or wildcard command access.
+- GUI-to-privileged-helper credentials should be passed through standard
+  input rather than process arguments, avoiding exposure in tools such as
+  `ps`.
+- Input validation should strictly constrain SSIDs, WPA2 passphrases, MAC
+  addresses, and station limits before writing configuration or invoking
+  privileged operations.
+- `/etc/hostapd/hostapd.conf` contains a secret and should be mode `0600`.
+  The deny list contains potentially identifying MAC addresses and should
+  not be published.
+- Public examples must contain placeholders only. Never commit live
+  credentials, client identifiers, local backups, or generated QR images.
+
+These are design requirements, not verified properties of the current
+documentation-only checkout. Audit the actual installer, privileged helper
+argument handling, file permissions, and firewall changes before deployment.
+
+## 2. Executable Setup Commands
+
+### Installation and initial setup
 
 **Installation is not available from this documentation-only checkout.**
 There is currently no `install.sh`, service unit, executable manager, GNOME
 extension, or configuration template to install. Do not run installer
 commands copied from this guide until those files are present and reviewed.
+The steps below are the intended deployment sequence for a complete,
+reviewed package; they will fail in this documentation-only checkout.
+
+> [!CAUTION]
+> The `cp` command below overwrites `/etc/hostapd/hostapd.conf`. Use it only
+> for a fresh setup when no local configuration needs to be preserved. Back up
+> and review an existing configuration before replacing it.
+
+```bash
+# 1. Install Fedora system dependencies
+sudo dnf install -y hostapd dnsmasq iw qrencode gtk4 libadwaita python3-gobject firewalld iptables
+
+# 2. Run the repository installer (deploys binaries, systemd unit, udev rule, sudoers, and GNOME extension)
+chmod +x install.sh
+./install.sh
+
+# 3. Configure initial Wi-Fi credentials (if setting up from scratch)
+sudo cp config/hostapd.conf.example /etc/hostapd/hostapd.conf
+sudo chmod 0600 /etc/hostapd/hostapd.conf
+sudo touch /etc/hostapd/deny_mac.txt
+
+# 4. Reload system daemons and start the hotspot service
+sudo udevadm control --reload-rules
+sudo systemctl daemon-reload
+sudo systemctl start velan-hotspot.service
+
+# 5. Enable the GNOME Quick Settings extension (if not already active)
+gnome-extensions enable velan-hotspot-toggle@local
+```
 
 The intended packaging workflow is:
 
@@ -210,9 +275,9 @@ The intended packaging workflow is:
 Do not overwrite an existing hostapd configuration automatically. Protect
 the live configuration because it contains the hotspot passphrase.
 
-## Configuration and everyday use
+### Configuration and everyday use
 
-### SSID, passphrase, and client limit
+#### SSID, passphrase, and client limit
 
 The intended hostapd configuration includes these settings:
 
@@ -249,7 +314,7 @@ Change settings using the manager when available, or follow the packaged
 configuration/restart procedure. Do not edit a live configuration and assume
 that hostapd has loaded it; use the supported reload or restart operation.
 
-### Blocking and unblocking clients
+#### Blocking and unblocking clients
 
 Use the manager's client list and blocking control when available. It should
 identify a client by its MAC address and update the hostapd deny list, then
@@ -260,52 +325,82 @@ MAC filtering is not strong authentication: MAC addresses can be spoofed.
 Use WPA2 and a strong passphrase as the primary access control. Only add
 addresses you have verified; avoid publishing client MAC addresses.
 
-### Joining with a QR code
+#### Joining with a QR code
 
 Open the manager's QR-code dialog, check that the SSID is correct, and show
 the code only to intended guests. The QR code encodes the Wi-Fi passphrase.
 Close the dialog when finished, and do not save or share a screenshot.
 
-## Security
+## 3. Verification & Recovery Commands
 
-The intended security model is least privilege:
+### Verification checklist
 
-- The sudoers policy should grant passwordless privilege only for the
-  `velan-hotspot-manager` and `velan-hotspot-config` commands, with no broad
-  shell, editor, or wildcard command access.
-- GUI-to-privileged-helper credentials should be passed through standard
-  input rather than process arguments, avoiding exposure in tools such as
-  `ps`.
-- Input validation should strictly constrain SSIDs, WPA2 passphrases, MAC
-  addresses, and station limits before writing configuration or invoking
-  privileged operations.
-- `/etc/hostapd/hostapd.conf` contains a secret and should be mode `0600`.
-  The deny list contains potentially identifying MAC addresses and should
-  not be published.
-- Public examples must contain placeholders only. Never commit live
-  credentials, client identifiers, local backups, or generated QR images.
+Run these checks after installation. Expected output is indicative; exact
+formatting varies by Fedora, systemd, GNOME, and iptables version.
 
-These are design requirements, not verified properties of the current
-documentation-only checkout. Audit the actual installer, privileged helper
-argument handling, file permissions, and firewall changes before deployment.
+| Layer | Command to run | Expected result |
+|---|---|---|
+| systemd service | `systemctl is-active velan-hotspot.service` | `active` |
+| Virtual AP interface | `ip -4 addr show ap0` | Interface is `UP` and has `inet 10.42.0.1/24`. |
+| RF-kill radio state | `rfkill list wifi` | `Soft blocked: no` and `Hard blocked: no`. |
+| firewalld zone | `sudo firewall-cmd --zone=trusted --query-interface=ap0 && echo "OK"` | `OK` (the query exits with status 0). |
+| Docker NAT rules | `sudo iptables -L DOCKER-USER -v -n` | Intended `ACCEPT` rules for forwarding between `ap0` and the upstream are present. |
+| sudoers policy | `sudo visudo -c -f /etc/sudoers.d/velan-hotspot` | Policy parses successfully (typically `parsed OK`). |
+| GNOME extension | `gnome-extensions info velan-hotspot-toggle@local` | `Enabled: Yes` and `State: ACTIVE` (wording may vary by GNOME release). |
+| Extension logs | `journalctl -b _COMM=gnome-shell --since "10 minutes ago" --no-pager \| grep -i "velan-hotspot"` | No error or warning lines. The command can also show normal informational log lines. |
+| GUI Python syntax | `python3 -m py_compile /usr/local/bin/velan-hotspot-manager-gui && echo "GUI OK"` | `GUI OK`. If the cache directory is not writable, run with appropriate privilege or set `PYTHONPYCACHEPREFIX` to a writable directory. |
 
-## Troubleshooting summary
+The `DOCKER-USER` check applies when Docker is installed and uses that chain.
+An absent chain is not proof that the hotspot firewall is correct or broken;
+inspect the active firewall backend and routing path. A successful service
+check also does not by itself prove clients can obtain DHCP leases or reach
+the Internet.
 
-The most important operational warning for affected MediaTek MT7902
-(`14c3:7902`, `mt7921e`) systems is to avoid toggling the global Wi-Fi radio
-while `ap0` is active. On some ASUS systems this can precede firmware lockups
-and disappearance of `wlp2s0`. When using wired Ethernet, keep the global
-radio on and disconnect the Wi-Fi network connection instead:
+### MT7902 emergency recovery
+
+> [!CAUTION]
+> The PCIe reset may disconnect devices and the ASUS EC reset powers off the
+> entire computer. Confirm the PCI address locally, save work, and do not run
+> these steps remotely if you would lose access. The PCI address below is
+> machine-specific.
+
+If `wlp2s0` disappears with `mt7921e` errors such as `driver own failed` or
+`Failed to get patch semaphore`, follow the stages in order and stop once the
+interface returns:
+
+```bash
+# Step 1: Stop the hotspot service
+sudo systemctl stop velan-hotspot.service
+
+# Step 2: Attempt PCIe bus remove and rescan (replace 0000:02:00.0 if your bus ID differs)
+echo 1 | sudo tee /sys/bus/pci/devices/0000:02:00.0/remove
+sleep 2
+echo 1 | sudo tee /sys/bus/pci/rescan
+sleep 2
+ip link show wlp2s0
+
+# Step 3: If wlp2s0 is still missing, run an ASUS EC 60-second hard reset:
+#   1) Run: systemctl poweroff
+#   2) Unplug AC charger and all USB cables/adapters
+#   3) Hold the physical Power button continuously for 60 seconds, wait 10s, and boot up
+
+# Step 4: Once wlp2s0 is back, reset the failed flag and start the hotspot
+sudo systemctl reset-failed velan-hotspot.service
+sudo systemctl start velan-hotspot.service
+```
+
+For detailed cautions, symptoms, and the full physical recovery procedure,
+see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+### Preventive workflow
+
+Do not toggle the global GNOME **Wi-Fi** switch (RF-kill) while `ap0` is
+active on affected MT7902 systems. When using wired Ethernet, keep the global
+radio on and use **Disconnect** on the Wi-Fi network instead:
 
 ```sh
 nmcli device disconnect wlp2s0
 ```
-
-If `wlp2s0` disappears, recover in stages: stop the hotspot service; if
-necessary, try the machine-specific PCIe remove/rescan procedure; use the
-60-second ASUS embedded-controller reset only as a last resort. The exact
-commands, safety cautions, and diagnostics are in
-[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## License
 

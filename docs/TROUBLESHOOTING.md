@@ -24,9 +24,11 @@ Do not assume that `wlp2s0`, PCI address `0000:02:00.0`, or the service state
 shown in examples matches your computer. Substitute verified values where
 appropriate.
 
-## MediaTek MT7902 (`14c3:7902`, `mt7921e`) firmware lockups
+## 1. Architecture & Security Context
 
-### Symptoms
+### MediaTek MT7902 (`14c3:7902`, `mt7921e`) firmware lockups
+
+#### Symptoms
 
 On some systems using the MediaTek MT7902 wireless adapter and `mt7921e`
 driver, changing the global Wi-Fi radio state while the virtual AP is active
@@ -38,7 +40,7 @@ can be followed by a firmware or driver lockup. Reported symptoms include:
 - `RTNETLINK answers: Connection timed out`
 - `wlp2s0` disappearing or failing to return after the radio is re-enabled
 
-### Root-cause context
+#### Root-cause context
 
 The suspected failure path is that the global RF-kill/radio switch
 (`asus-wlan` or `phy0`) changes power state while the driver is managing both
@@ -51,7 +53,7 @@ not a universal behavior of all MediaTek adapters. The exact cause should be
 confirmed from the logs on the affected machine. A software workaround does
 not guarantee that the firmware lockup cannot recur.
 
-### Preventive workflow
+#### Preventive workflow
 
 When providing Internet through wired Ethernet while the hotspot is active:
 
@@ -71,13 +73,49 @@ If the Wi-Fi station connection is required, use the normal NetworkManager
 connection controls while keeping the radio enabled. Do not assume that
 disconnecting the client connection and disabling the radio are equivalent.
 
-## Recovery when `wlp2s0` vanishes
+## 2. Executable Recovery Commands
+
+> [!CAUTION]
+> The PCIe reset is machine-specific and can disconnect devices. The ASUS EC
+> procedure powers off the whole computer and requires physical access. Verify
+> the PCI address, save work, and do not perform these steps remotely if you
+> would lose access. Stop after the first step that restores `wlp2s0`.
+
+If `wlp2s0` is missing with errors such as `driver own failed` or
+`Failed to get patch semaphore`, use this staged procedure:
+
+```bash
+# Step 1: Stop the hotspot service
+sudo systemctl stop velan-hotspot.service
+
+# Step 2: Attempt PCIe bus remove and rescan (replace 0000:02:00.0 if your bus ID differs)
+echo 1 | sudo tee /sys/bus/pci/devices/0000:02:00.0/remove
+sleep 2
+echo 1 | sudo tee /sys/bus/pci/rescan
+sleep 2
+ip link show wlp2s0
+
+# Step 3: If wlp2s0 is still missing, run an ASUS EC 60-second hard reset:
+#   1) Run: systemctl poweroff
+#   2) Unplug AC charger and all USB cables/adapters
+#   3) Hold the physical Power button continuously for 60 seconds, wait 10s, and boot up
+
+# Step 4: Once wlp2s0 is back, reset the failed flag and start the hotspot
+sudo systemctl reset-failed velan-hotspot.service
+sudo systemctl start velan-hotspot.service
+```
+
+Only run the final two commands after the adapter has returned and the
+hotspot's prerequisites are healthy. The PCI address `0000:02:00.0` is an
+example; verify it with `lspci -D -nn`.
+
+### Detailed recovery steps
 
 Proceed in order and stop as soon as the wireless interface recovers. The
 second and third tiers are disruptive and hardware-specific. Do not perform
 them remotely if they could disconnect your only management connection.
 
-### Tier 1: Stop the hotspot service
+#### Tier 1: Stop the hotspot service
 
 Stop the service to remove activity from the AP interface before trying
 device-level recovery:
@@ -101,7 +139,7 @@ the cause is understood:
 journalctl -u velan-hotspot.service -b --no-pager
 ```
 
-### Tier 2: PCIe bus remove and rescan
+#### Tier 2: PCIe bus remove and rescan
 
 Use this only if the adapter is confirmed at PCI address `0000:02:00.0` and
 the driver has not recovered. Removing the device temporarily disconnects
@@ -126,7 +164,7 @@ nmcli device status
 If the device does not reappear, do not repeatedly remove/rescan it. Save
 relevant logs and proceed to a full system power-off if needed.
 
-### Tier 3: ASUS embedded-controller 60-second hard reset
+#### Tier 3: ASUS embedded-controller 60-second hard reset
 
 This is a last-resort, physical recovery procedure for affected ASUS
 hardware. It causes a complete shutdown and requires physical access:
@@ -157,9 +195,11 @@ manufacturer's instructions if the power-button behavior differs, and do
 not open the chassis or disconnect internal components as part of this
 procedure.
 
-## Common hotspot problems
+## 3. Verification & Diagnostics
 
-### `ap0` is missing
+### Common hotspot problems
+
+#### `ap0` is missing
 
 Check that the driver supports AP mode and the interface combination:
 
@@ -180,7 +220,7 @@ Check for an existing `ap0` before attempting interface creation again. If
 the adapter or driver cannot support simultaneous station/AP operation, use
 a wired uplink or a separate supported Wi-Fi adapter.
 
-### NetworkManager changes or removes `ap0`
+#### NetworkManager changes or removes `ap0`
 
 Confirm the udev rule is installed and matches the interface name. Reloading
 rules does not necessarily retroactively change the management state of an
@@ -195,7 +235,7 @@ nmcli device status
 Avoid manually marking interfaces unmanaged as a permanent workaround unless
 that behavior is understood and documented for the host.
 
-### Clients connect but have no IP address
+#### Clients connect but have no IP address
 
 Check that dnsmasq is running, bound to `ap0`, and using the intended DHCP
 range. Check for address-pool conflicts with other local networks and inspect
@@ -211,7 +251,7 @@ journalctl -u dnsmasq -b --no-pager
 The exact dnsmasq unit and log destination may differ if the implementation
 uses a dedicated instance or launches dnsmasq under the hotspot service.
 
-### Clients have no Internet access
+#### Clients have no Internet access
 
 First determine whether local connectivity to `10.42.0.1` and DHCP work.
 Then verify the selected uplink, IPv4 forwarding, firewalld zone assignment,
@@ -229,14 +269,14 @@ Do not add broad firewall accepts as a diagnostic shortcut. Determine which
 interface and direction are blocked, make the smallest required change, and
 verify that existing host and container firewall policy remains intact.
 
-### SSID or password changes do not take effect
+#### SSID or password changes do not take effect
 
 Check that the active hostapd configuration is the file you changed and that
 the service has reloaded it. Validate the SSID and passphrase against the
 implementation's documented limits. Do not include the passphrase in shell
 arguments, debug output, support requests, or public logs.
 
-### A client remains connected after being blocked
+#### A client remains connected after being blocked
 
 Check both persistent and active state: the MAC address should be in the
 configured deny list and hostapd should have applied the updated ACL. A
@@ -244,7 +284,7 @@ client may need to be disconnected from the current session as well as denied
 future association attempts. MAC filtering is not a substitute for WPA2
 security because client addresses can be spoofed.
 
-## Diagnostic commands
+### Diagnostic commands
 
 Collect these before changing firewall or driver state:
 
